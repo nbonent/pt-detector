@@ -1,0 +1,32 @@
+# Model weights and converted RKNN files (distribute separately).
+*.pt
+*.rknn
+*.onnx
+*.engine
+
+# Test footage and orthophotos are not part of the source-only repository.
+*.mp4
+*.mkv
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+
+# Native build output and SDK/runtime binaries.
+native/build/
+*.so
+*.o
+*.a
+native/include/rknn_api.h
+
+# Python environments, bytecode, generated calibration data and logs.
+.venv/
+.condaenv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+calib/
+dataset.txt
+*.log
