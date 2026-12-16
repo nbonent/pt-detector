@@ -68,15 +68,16 @@ PAGE = """<!doctype html>
   .arrows [data-move="left"] { grid-column:1; grid-row:2; }
   .arrows [data-move="down"] { grid-column:2; grid-row:2; }
   .arrows [data-move="right"] { grid-column:3; grid-row:2; }
-  main { display:grid; gap:16px; padding:16px 22px 24px;
-         grid-template-columns:minmax(230px, .75fr) repeat(2, minmax(300px, 1.4fr)); }
+   main { display:grid; gap:16px; padding:16px 22px 24px;
+          grid-template-columns:minmax(230px, .75fr) repeat(2, minmax(300px, 1.4fr)); }
   section { background:var(--panel); border:1px solid var(--line); border-radius:12px;
              overflow:hidden; }
   h2 { margin:0; padding:11px 14px; font-size:14px; font-weight:600;
        border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
   #peopleCount { margin-left:auto; color:var(--muted); font-variant-numeric:tabular-nums; }
-  .people-panel { display:flex; flex-direction:column; min-height:0; }
-  .people-list { list-style:none; overflow:auto; margin:0; padding:8px; }
+   .people-panel { display:flex; flex-direction:column; min-height:0;
+                   grid-column:1; grid-row:1; }
+   .people-list { list-style:none; overflow:auto; margin:0; padding:8px; }
   .person-row { border-bottom:1px solid var(--line); padding:9px 5px; }
   .person-coordinate { color:var(--text); font-size:12px; line-height:1.35;
                        overflow-wrap:anywhere; }
@@ -84,11 +85,12 @@ PAGE = """<!doctype html>
                     padding-left:2px; color:var(--muted); font-size:13px; }
   .color-chip { width:13px; height:13px; border:1px solid #ffffff55; border-radius:50%; flex:none; }
   .empty-list { padding:12px 5px; color:var(--muted); font-size:13px; }
-  #miniMapPanel { position:fixed; z-index:20; left:50%; bottom:12px;
-                  transform:translateX(-50%); width:min(320px, 42vw);
-                  padding:7px 8px 8px; background:#171c22e8;
-                  border:1px solid #52616f; border-radius:10px;
-                  box-shadow:0 4px 18px #0009; pointer-events:none; }
+   #miniMapPanel { position:static; grid-column:1; grid-row:2; width:100%;
+                   padding:7px 8px 8px; background:#171c22e8;
+                   border:1px solid #52616f; border-radius:10px;
+                   box-shadow:0 4px 18px #0009; pointer-events:none; }
+   #rawPanel { grid-column:2; grid-row:1; }
+   #annotatedPanel { grid-column:3; grid-row:1; }
   #miniMapTitle { padding-bottom:5px; color:var(--text); font-size:11px;
                   text-align:center; font-variant-numeric:tabular-nums; }
   #miniMapStage { position:relative; width:100%; line-height:0; }
@@ -102,17 +104,22 @@ PAGE = """<!doctype html>
           color:var(--muted); font-size:13px; pointer-events:none; }
   @media (max-width: 1100px) {
     main { grid-template-columns:minmax(220px, 280px) minmax(0, 1fr); }
-    .people-panel { grid-row:span 2; }
+    .people-panel { grid-column:1; grid-row:1 / span 2; }
+    #miniMapPanel { grid-column:1; grid-row:3; }
+    #rawPanel { grid-column:2; grid-row:1; }
+    #annotatedPanel { grid-column:2; grid-row:2; }
     .source-controls { flex-basis:100%; margin-left:0; justify-content:center; }
   }
   @media (max-width: 720px) {
     main { padding:12px; grid-template-columns:1fr; }
-    .people-panel { grid-row:auto; max-height:260px; }
+    .people-panel { grid-column:1; grid-row:1; max-height:260px; }
+    #miniMapPanel { grid-column:1; grid-row:2; }
+    #rawPanel { grid-column:1; grid-row:3; }
+    #annotatedPanel { grid-column:1; grid-row:4; }
     header { padding:12px 14px; }
     .controls { padding:10px 14px; } .arrows { margin-left:0; }
     .source-controls { flex-basis:100%; gap:8px; }
     #imageName { max-width:100%; overflow-wrap:anywhere; }
-    #miniMapPanel { width:min(280px, 78vw); bottom:8px; }
   }
 </style>
 </head>
@@ -152,14 +159,24 @@ PAGE = """<!doctype html>
       <li class="empty-list">Пока никого не обнаружено</li>
     </ul>
   </section>
-  <section>
+  <aside id="miniMapPanel" aria-label="Мини-карта ортофотоплана">
+    <div id="miniMapTitle">Мини-карта · камера <span id="mapPosition">x: 0 ; y: 0</span></div>
+    <div id="miniMapStage">
+      <img id="miniMapImage" src="/map.jpg" alt="Уменьшенная карта">
+      <svg id="miniMapOverlay" viewBox="0 0 1 1" preserveAspectRatio="none"
+           aria-hidden="true">
+        <rect id="cameraRect" x="0" y="0" width="0" height="0"></rect>
+      </svg>
+    </div>
+  </aside>
+  <section id="rawPanel">
     <h2><span class="dot"></span>Сырой поток (эмуляция камеры)</h2>
     <div class="video">
       <img src="/stream/raw" alt="Сырой поток">
       <div class="hint">ожидание кадров…</div>
     </div>
   </section>
-  <section>
+  <section id="annotatedPanel">
     <h2><span class="dot" style="background:#f5a524"></span>Разметка ptpeople</h2>
     <div class="video">
       <img src="/stream/annotated" alt="Размеченный поток">
@@ -167,16 +184,6 @@ PAGE = """<!doctype html>
     </div>
   </section>
 </main>
-<aside id="miniMapPanel" aria-label="Мини-карта ортофотоплана">
-  <div id="miniMapTitle">Мини-карта · камера <span id="mapPosition">x: 0 ; y: 0</span></div>
-  <div id="miniMapStage">
-    <img id="miniMapImage" src="/map.jpg" alt="Уменьшенная карта">
-    <svg id="miniMapOverlay" viewBox="0 0 1 1" preserveAspectRatio="none"
-         aria-hidden="true">
-      <rect id="cameraRect" x="0" y="0" width="0" height="0"></rect>
-    </svg>
-  </div>
-</aside>
 <script>
 const statusEl = document.getElementById("status");
 const cameraStateEl = document.getElementById("cameraState");
