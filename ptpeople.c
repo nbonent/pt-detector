@@ -766,7 +766,7 @@ gst_ptpeople_class_init(GstPtPeopleClass *klass)
     g_object_class_install_property(
         object_class, PROP_CONFIDENCE,
         g_param_spec_double("confidence", "Confidence threshold",
-                            "Minimum person confidence score", 0.0, 1.0, 0.25,
+                            "Minimum person confidence score", 0.0, 1.0, 0.6,
                             G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS |
                                 GST_PARAM_MUTABLE_READY));
     g_object_class_install_property(
@@ -822,7 +822,7 @@ gst_ptpeople_init(GstPtPeople *self)
 {
     self->model = NULL;
     self->rknn_cores = g_strdup("auto");
-    self->confidence = 0.25;
+    self->confidence = 0.6;
     self->iou = 0.45;
     self->drop_empty = TRUE;
     self->overlap = 96;

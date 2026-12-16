@@ -27,7 +27,7 @@ class PtPeople(GstBase.BaseTransform):
     person_class = GObject.Property(type=int, minimum=0, maximum=9999, default=0, flags=FLAGS)
     interval = GObject.Property(type=int, minimum=1, maximum=100000, default=1, flags=FLAGS)
     overlap = GObject.Property(type=int, minimum=0, maximum=320, default=96, flags=FLAGS)
-    confidence = GObject.Property(type=float, minimum=0., maximum=1., default=0.25, flags=FLAGS)
+    confidence = GObject.Property(type=float, minimum=0., maximum=1., default=0.6, flags=FLAGS)
     iou = GObject.Property(type=float, minimum=0.01, maximum=1., default=0.45, flags=FLAGS)
     backend = GObject.Property(type=str, default="auto", flags=FLAGS)
     rknn_cores = GObject.Property(type=str, default="auto", flags=FLAGS)

@@ -1,0 +1,24 @@
+[Unit]
+Description=pt-detector: веб-поток ортофотоплана с детекцией ptpeople (RKNN NPU)
+Documentation=file:///home/orangepi/pt-detector/README_ORANGE_PI.md
+After=network.target
+
+[Service]
+Type=simple
+User=orangepi
+Group=orangepi
+WorkingDirectory=/home/orangepi/pt-detector
+Environment=HOME=/home/orangepi
+Environment=PYTHONUNBUFFERED=1
+# Необязательные переопределения из файла:
+# IMAGE, WEB_PORT, WIDTH, HEIGHT, FPS, JPEG_QUALITY, CONFIDENCE.
+EnvironmentFile=-/home/orangepi/pt-detector/pt-detector.env
+ExecStart=/home/orangepi/pt-detector/run_web_npu.sh
+# Поток умеет перезапускаться сам через execv (PID сохраняется),
+# поэтому Type=simple и обычный Restart подходят без изменений.
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

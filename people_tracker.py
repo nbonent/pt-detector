@@ -79,11 +79,50 @@ def dominant_clothing_color(frame: np.ndarray, box) -> str:
     return max(counts, key=counts.get) if counts else "серый"
 
 
+def deduplicate_boxes(boxes):
+    """Keep the strongest box when detections substantially overlap."""
+    valid = []
+    for box in boxes:
+        if not isinstance(box, (list, tuple)) or len(box) < 5:
+            continue
+        x1, y1, x2, y2, confidence = map(float, box[:5])
+        area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        if area <= 0.0:
+            continue
+        valid.append((x1, y1, x2, y2, confidence, area))
+
+    # Process the strongest detection first so a weak duplicate cannot
+    # replace the better box.
+    valid.sort(key=lambda item: item[4], reverse=True)
+    kept = []
+    for box in valid:
+        x1, y1, x2, y2, _, area = box
+        duplicate = False
+        for other in kept:
+            ox1, oy1, ox2, oy2, _, other_area = other
+            intersection = max(0.0, min(x2, ox2) - max(x1, ox1)) * max(
+                0.0, min(y2, oy2) - max(y1, oy1)
+            )
+            if intersection <= 0.0:
+                continue
+            union = area + other_area - intersection
+            iou = intersection / union if union > 0 else 0.0
+            overlap_of_smaller = intersection / min(area, other_area)
+            if iou >= 0.65 or overlap_of_smaller >= 0.85:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(box)
+
+    return [box[:5] for box in kept]
+
+
 class PeopleTracker:
     """Maintains one list entry per same-color detection in source-image space."""
 
     CONFIRMATIONS_REQUIRED = 2
     CANDIDATE_TTL_NS = 5_000_000_000
+    MIN_CONFIDENCE = 0.6
 
     def __init__(
         self,
@@ -92,10 +131,14 @@ class PeopleTracker:
         frame_width: int,
         frame_height: int,
         pending_limit: int = 64,
+        min_confidence: float = MIN_CONFIDENCE,
     ) -> None:
         self.scale_x = float(view_width) / max(1, frame_width)
         self.scale_y = float(view_height) / max(1, frame_height)
         self.pending_limit = pending_limit
+        # Записи с меньшей уверенностью не попадают в веб-список: так
+        # отсекаются ложные срабатывания, набравшие один-два кадра.
+        self.min_confidence = min(1.0, max(0.0, float(min_confidence)))
         self._lock = threading.Lock()
         self._pending: "OrderedDict[int, Tuple[np.ndarray, float, float]]" = OrderedDict()
         self._people: Dict[int, dict] = {}
@@ -123,9 +166,7 @@ class PeopleTracker:
 
         frame, camera_x, camera_y = origin
         detections = []
-        for box in boxes:
-            if not isinstance(box, (list, tuple)) or len(box) < 5:
-                continue
+        for box in deduplicate_boxes(boxes):
             x1, y1, x2, y2, confidence = map(float, box[:5])
             color = dominant_clothing_color(frame, (x1, y1, x2, y2))
             center_x = camera_x + ((x1 + x2) * 0.5) * self.scale_x
@@ -144,6 +185,9 @@ class PeopleTracker:
                     track["x"] = center_x
                     track["y"] = center_y
                     track["confidence"] = confidence
+                    track["best_confidence"] = max(
+                        track.get("best_confidence", 0.0), confidence
+                    )
                     if track["last_pts"] != int(pts):
                         track["sightings"] += 1
                         track["last_pts"] = int(pts)
@@ -160,6 +204,7 @@ class PeopleTracker:
                         "x": center_x,
                         "y": center_y,
                         "confidence": confidence,
+                        "best_confidence": confidence,
                         "sightings": 1,
                         "last_pts": int(pts),
                     }
@@ -174,10 +219,17 @@ class PeopleTracker:
                 candidate["x"] = center_x
                 candidate["y"] = center_y
                 candidate["confidence"] = confidence
+                candidate["best_confidence"] = max(
+                    candidate.get("best_confidence", 0.0), confidence
+                )
                 if candidate["last_pts"] != int(pts):
                     candidate["sightings"] += 1
                     candidate["last_pts"] = int(pts)
                 if candidate["sightings"] < self.CONFIRMATIONS_REQUIRED:
+                    continue
+                # Кандидат остаётся в списке до TTL: если уверенность ещё
+                # поднимется выше порога, запись появится позже.
+                if candidate["best_confidence"] < self.min_confidence:
                     continue
 
                 self._people[self._next_id] = {
@@ -187,6 +239,7 @@ class PeopleTracker:
                     "x": candidate["x"],
                     "y": candidate["y"],
                     "confidence": candidate["confidence"],
+                    "best_confidence": candidate["best_confidence"],
                     "sightings": candidate["sightings"],
                     "last_pts": candidate["last_pts"],
                 }
@@ -220,13 +273,16 @@ class PeopleTracker:
         with self._lock:
             people = []
             for track in sorted(self._people.values(), key=lambda item: item["id"]):
+                best = track.get("best_confidence", track["confidence"])
+                if best < self.min_confidence:
+                    continue
                 people.append({
                     "id": track["id"],
                     "color": track["color"],
                     "color_hex": track["color_hex"],
                     "x": round(track["x"]),
                     "y": round(track["y"]),
-                    "confidence": round(track["confidence"], 3),
+                    "confidence": round(best, 3),
                     "sightings": track["sightings"],
                 })
             return {"total": len(people), "people": people}

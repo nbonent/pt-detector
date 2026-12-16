@@ -104,7 +104,7 @@ class RknnYolo:
         model_path: str,
         labels: Optional[Sequence[str]] = None,
         input_size: int = 640,
-        conf: float = 0.25,
+        conf: float = 0.6,
         iou: float = 0.45,
         cores: str = "auto",
         layout: str = "nhwc",

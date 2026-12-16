@@ -12,6 +12,8 @@
 Снимок:    /snapshot/raw, /snapshot/annotated
 Статус:    /stats
 Управление: GET/POST /control, список: /people
+Источник:  GET /image, POST /upload (свой снимок вместо статического)
+Процесс:   POST /restart (перезапуск процесса)
 """
 
 from __future__ import annotations
@@ -20,9 +22,11 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 STREAMS = ("raw", "annotated")
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+_STARTED_AT = time.time()
 
 PAGE = """<!doctype html>
 <html lang="ru">
@@ -47,7 +51,16 @@ PAGE = """<!doctype html>
                      font:inherit; cursor:pointer; touch-action:manipulation; }
   .controls button:hover { border-color:var(--accent); }
   .controls button.active { background:#174c37; border-color:var(--accent); }
+  .controls button:disabled, .controls .file-button.disabled { opacity:.5; cursor:default; }
+  .file-button { border:1px solid var(--line); border-radius:8px; color:var(--text);
+                 background:#202832; padding:8px 12px; font:inherit; cursor:pointer;
+                 touch-action:manipulation; }
+  .file-button:hover { border-color:var(--accent); }
+  #imageName { color:var(--text); font-size:13px; font-variant-numeric:tabular-nums; }
+  #serverState { color:var(--muted); font-size:13px; }
   #cameraState, .key-hint { color:var(--muted); font-size:13px; }
+  .source-controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px;
+                     margin-left:clamp(16px, 4vw, 80px); }
   .arrows { display:grid; grid-template-columns:repeat(3,40px); grid-template-rows:repeat(2,36px);
             gap:4px; margin-left:auto; }
   .arrows button { padding:2px; font-size:18px; }
@@ -63,7 +76,6 @@ PAGE = """<!doctype html>
        border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
   #peopleCount { margin-left:auto; color:var(--muted); font-variant-numeric:tabular-nums; }
   .people-panel { display:flex; flex-direction:column; min-height:0; }
-  .people-note { padding:8px 12px 0; margin:0; color:var(--muted); font-size:12px; }
   .people-list { list-style:none; overflow:auto; margin:0; padding:8px; }
   .person-row { border-bottom:1px solid var(--line); padding:9px 5px; }
   .person-coordinate { color:var(--text); font-size:12px; line-height:1.35;
@@ -91,12 +103,15 @@ PAGE = """<!doctype html>
   @media (max-width: 1100px) {
     main { grid-template-columns:minmax(220px, 280px) minmax(0, 1fr); }
     .people-panel { grid-row:span 2; }
+    .source-controls { flex-basis:100%; margin-left:0; justify-content:center; }
   }
   @media (max-width: 720px) {
     main { padding:12px; grid-template-columns:1fr; }
     .people-panel { grid-row:auto; max-height:260px; }
     header { padding:12px 14px; }
     .controls { padding:10px 14px; } .arrows { margin-left:0; }
+    .source-controls { flex-basis:100%; gap:8px; }
+    #imageName { max-width:100%; overflow-wrap:anywhere; }
     #miniMapPanel { width:min(280px, 78vw); bottom:8px; }
   }
 </style>
@@ -111,6 +126,16 @@ PAGE = """<!doctype html>
   <button id="autoMode" type="button">Автоматически</button>
   <button id="manualMode" type="button">Ручной режим</button>
   <span id="cameraState">загрузка…</span>
+  <div class="source-controls" aria-label="Процесс и источник снимка">
+    <span>Снимок-пример:</span>
+    <span id="imageName">загрузка…</span>
+    <button id="restartButton" type="button"
+            title="Перезапустить процесс с текущим снимком">⟳ Перезапустить процесс</button>
+    <label class="file-button" id="uploadLabel" for="uploadInput">Загрузить снимок</label>
+    <input id="uploadInput" type="file" hidden
+           accept="image/jpeg,image/png,image/tiff,.jpg,.jpeg,.png,.tif,.tiff">
+    <span id="serverState"></span>
+  </div>
   <div class="arrows" aria-label="Перемещение камеры">
     <button type="button" data-move="up" aria-label="Вверх" title="Вверх (↑)">↑</button>
     <button type="button" data-move="left" aria-label="Влево" title="Влево (←)">←</button>
@@ -123,7 +148,6 @@ PAGE = """<!doctype html>
   <section class="people-panel">
     <h2><span class="dot" style="background:#5b9cff"></span>Найденные люди
       <span id="peopleCount">0</span></h2>
-    <p class="people-note">Запись появляется после обнаружения в двух кадрах.</p>
     <ul id="peopleList" class="people-list">
       <li class="empty-list">Пока никого не обнаружено</li>
     </ul>
@@ -163,17 +187,153 @@ const peopleListEl = document.getElementById("peopleList");
 const miniMapOverlay = document.getElementById("miniMapOverlay");
 const cameraRect = document.getElementById("cameraRect");
 const mapPositionEl = document.getElementById("mapPosition");
+const miniMapImage = document.getElementById("miniMapImage");
+const restartButton = document.getElementById("restartButton");
+const uploadInput = document.getElementById("uploadInput");
+const uploadLabel = document.getElementById("uploadLabel");
+const imageNameEl = document.getElementById("imageName");
+const serverStateEl = document.getElementById("serverState");
 let cameraMode = "auto";
+let serverBusy = false;
+let activeStarted = null;
+let reconnectTimer = null;
 document.querySelectorAll(".video img").forEach((img) => {
   img.addEventListener("load", () => {
     const hint = img.parentElement.querySelector(".hint");
     if (hint) hint.style.display = "none";
   });
 });
+
+function streamImages() {
+  return [...document.querySelectorAll(".video img")];
+}
+
+// Перескрепляем MJPEG-потоки после перезапуска процесса: адрес тот же,
+// но старые соединения мертвы, поэтому добавляем метку времени.
+function reloadStreams() {
+  const stamp = "?" + Date.now();
+  for (const img of streamImages()) {
+    const base = (img.dataset.base || img.getAttribute("src") || "").split("?")[0];
+    img.dataset.base = base;
+    const hint = img.parentElement.querySelector(".hint");
+    if (hint) hint.style.display = "";
+    img.src = base + stamp;
+  }
+  miniMapImage.src = "/map.jpg" + stamp;
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer || serverBusy) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    reloadStreams();
+  }, 2500);
+}
+
+for (const img of streamImages()) {
+  img.addEventListener("error", scheduleReconnect);
+}
+miniMapImage.addEventListener("error", scheduleReconnect);
+
+function setBusy(busy, note) {
+  serverBusy = busy;
+  restartButton.disabled = busy;
+  uploadInput.disabled = busy;
+  uploadLabel.classList.toggle("disabled", busy);
+  serverStateEl.textContent = note || "";
+  if (!busy && note) {
+    // Статус — подсказка, а не постоянная надпись: гасим через 8 секунд.
+    setTimeout(() => {
+      if (!serverBusy) serverStateEl.textContent = "";
+    }, 8000);
+  }
+}
+
+async function fetchStats() {
+  const response = await fetch("/stats", { cache: "no-store" });
+  if (!response.ok) throw new Error("stats unavailable");
+  return response.json();
+}
+
+// Ждём именно новый процесс: сравниваем метку старта из /stats,
+// иначе можно «дождаться» ещё не остановившийся старый сервер.
+async function waitForRestart(previousStarted, timeoutMs = 120000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    try {
+      const stats = await fetchStats();
+      if (stats.started !== previousStarted) {
+        activeStarted = stats.started;
+        return true;
+      }
+    } catch (error) { /* сервер ещё перезапускается */ }
+  }
+  return false;
+}
+
+async function refreshImageInfo() {
+  try {
+    const response = await fetch("/image", { cache: "no-store" });
+    if (!response.ok) return;
+    const info = await response.json();
+    imageNameEl.textContent = info.name
+      ? info.name + " · " + info.width + "×" + info.height
+      : "—";
+  } catch (error) { /* сервер недоступен — обновится позже */ }
+}
+
+async function afterRestart(note) {
+  const ok = await waitForRestart(activeStarted);
+  if (!ok) {
+    setBusy(false, "сервер не ответил за 2 минуты");
+    return;
+  }
+  reloadStreams();
+  await refreshImageInfo();
+  await refreshCamera();
+  tick();
+  setBusy(false, note || "готово");
+}
+
+restartButton.addEventListener("click", async () => {
+  if (serverBusy) return;
+  if (!confirm("Перезапустить процесс? Потоки и найденные люди начнутся заново.")) return;
+  setBusy(true, "перезапуск процесса…");
+  try {
+    await fetch("/restart", { method: "POST" });
+  } catch (error) { /* процесс мог не успеть ответить — это нормально */ }
+  await afterRestart("процесс перезапущен");
+});
+
+uploadInput.addEventListener("change", async () => {
+  const file = uploadInput.files && uploadInput.files[0];
+  if (!file || serverBusy) return;
+  setBusy(true, "загрузка " + file.name + "…");
+  try {
+    const response = await fetch("/upload", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(file.name),
+      },
+      body: file,
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || "не удалось загрузить снимок");
+    setBusy(true, "снимок принят, перезапуск…");
+    await afterRestart("загружен " + (result.name || file.name));
+  } catch (error) {
+    setBusy(false, error.message || "ошибка загрузки");
+  } finally {
+    uploadInput.value = "";
+  }
+});
+
 async function tick() {
   try {
-    const response = await fetch("/stats", { cache: "no-store" });
-    const stats = await response.json();
+    const stats = await fetchStats();
+    if (typeof stats.started === "number") activeStarted = stats.started;
     const parts = [];
     for (const name of ["raw", "annotated"]) {
       const item = stats[name];
@@ -231,7 +391,8 @@ async function refreshPeople() {
     peopleListEl.appendChild(empty);
     return;
   }
-  for (const person of data.people) {
+  // Новые обнаружения показываем сверху: /people отдаёт записи по возрастанию id.
+  for (const person of [...data.people].reverse()) {
     const row = document.createElement("li");
     row.className = "person-row";
     const coordinates = document.createElement("div");
@@ -288,6 +449,8 @@ tick();
 setInterval(tick, 2000);
 refreshCamera();
 setInterval(refreshCamera, 300);
+refreshImageInfo();
+setInterval(refreshImageInfo, 15000);
 </script>
 </body>
 </html>
@@ -359,6 +522,10 @@ class _Handler(BaseHTTPRequestHandler):
     camera = None
     people = None
     map_jpeg = None
+    restart = None
+    upload = None
+    image_info = None
+    page_html = PAGE
     server_version = "PTWeb/1.0"
 
     def log_message(self, _format, *_args):
@@ -368,12 +535,16 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            self._send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            self._send_bytes(self.page_html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/stats":
+            payload = self.hub.stats()
+            payload["started"] = _STARTED_AT
             self._send_bytes(
-                json.dumps(self.hub.stats(), ensure_ascii=False).encode("utf-8"),
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 "application/json; charset=utf-8",
             )
+        elif path == "/image":
+            self._send_json(dict(self.image_info or {}))
         elif path == "/control" and self.camera is not None:
             self._send_json(self.camera.state(time.perf_counter()))
         elif path == "/people":
@@ -391,14 +562,33 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_error(404, "Not found")
 
     def do_POST(self):
-        if urlparse(self.path).path != "/control" or self.camera is None:
+        path = urlparse(self.path).path
+        if path == "/control":
+            self._control()
+        elif path == "/restart":
+            self._restart()
+        elif path == "/upload":
+            self._upload()
+        else:
+            self.send_error(404, "Not found")
+
+    def _read_body(self, limit: int) -> bytes:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            raise ValueError("некорректный Content-Length")
+        if length <= 0:
+            raise ValueError("пустое тело запроса")
+        if length > limit:
+            raise ValueError(f"слишком большой запрос: {length} байт")
+        return self.rfile.read(length)
+
+    def _control(self) -> None:
+        if self.camera is None:
             self.send_error(404, "Not found")
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length <= 0 or length > 4096:
-                raise ValueError("invalid request size")
-            command = json.loads(self.rfile.read(length).decode("utf-8"))
+            command = json.loads(self._read_body(4096).decode("utf-8"))
             if not isinstance(command, dict):
                 raise ValueError("expected a JSON object")
             now = time.perf_counter()
@@ -411,6 +601,33 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(state)
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             self._send_json({"error": str(exc)}, status=400)
+
+    def _restart(self) -> None:
+        if self.restart is None:
+            self.send_error(404, "Not found")
+            return
+        # Отвечаем до перезапуска: процесс остановится через долю секунды.
+        self._send_json({"ok": True, "restarting": True, "started": _STARTED_AT})
+        self.restart()
+
+    def _upload(self) -> None:
+        if self.upload is None:
+            self.send_error(404, "Not found")
+            return
+        try:
+            body = self._read_body(MAX_UPLOAD_BYTES)
+            name = unquote(self.headers.get("X-Filename", "") or "") or "plan"
+            info = self.upload(body, name)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=400)
+            return
+        except OSError as exc:
+            self._send_json(
+                {"error": f"не удалось сохранить снимок: {exc}"}, status=500
+            )
+            return
+        self._send_json(info)
+        self.restart(info["path"])
 
     def _send_json(self, payload: dict, status: int = 200) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -472,11 +689,26 @@ class _Handler(BaseHTTPRequestHandler):
 
 def start_server(hub: FrameHub, host: str = "0.0.0.0",
                  port: int = 8080, camera=None,
-                 people=None, map_jpeg: bytes | None = None
+                 people=None, map_jpeg: bytes | None = None,
+                 restart=None, upload=None, image_info: dict | None = None,
+                 min_confidence: float = 0.5
                  ) -> tuple[ThreadingHTTPServer, threading.Thread]:
     handler = type(
         "PTWebHandler", (_Handler,),
-        {"hub": hub, "camera": camera, "people": people, "map_jpeg": map_jpeg},
+        {
+            "hub": hub,
+            "camera": camera,
+            "people": people,
+            "map_jpeg": map_jpeg,
+            # Обычные функции, а не методы обработчика: staticmethod не даёт
+            # Python подставить self первым аргументом.
+            "restart": staticmethod(restart) if restart is not None else None,
+            "upload": staticmethod(upload) if upload is not None else None,
+            "image_info": image_info,
+            "page_html": PAGE.replace(
+                "__MIN_CONFIDENCE__", f"{float(min_confidence):.0%}"
+            ),
+        },
     )
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True

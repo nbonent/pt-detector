@@ -48,7 +48,11 @@ python3 orthophoto_stream.py --image plan.tif --output web --web-port 8080
 разметка. Камерой можно управлять автоматически или вручную: переключите
 режим в панели, затем используйте стрелки на странице или клавиши `← ↑ → ↓`.
 Слева отображается список подтверждённых в двух кадрах людей с доминирующим
-цветом одежды и координатами центра в пикселях исходного плана. Внизу по
+цветом одежды и координатами центра в пикселях исходного плана. Порог модели
+и порог для списка по умолчанию равны 60%; записи ниже порога в список не
+попадают (порог списка меняется через `--min-confidence`). Перекрывающиеся
+боксы одной детекции объединяются, чтобы один человек не создавал несколько
+записей. Внизу по
 центру находится мини-карта: уменьшенная копия плана с полупрозрачной зелёной
 рамкой текущего кадра. На Orange Pi размер кадра по умолчанию 640×640.
 Если план большой (TIFF), поставьте `libvips`:
@@ -71,6 +75,7 @@ sudo apt install libvips42 python3-pyvips
 | `--model best.pt` | веса `ptpeople` (CPU) |
 | `--model best.rknn` | веса `ptpeople` (NPU) |
 | `--drop-empty` | вернуть старое поведение: не показывать кадры без людей |
+| `--min-confidence 0.6` | порог уверенности для записей в веб-списке (0..1) |
 
 По умолчанию для веба `drop-empty=false`: размеченное окно обновляется
 каждый кадр, даже если людей нет. Если нужно, чтобы плагин, как раньше,
@@ -102,7 +107,7 @@ make -C native install
 ./gst-env.sh gst-launch-1.0 videotestsrc num-buffers=30 \
     ! video/x-raw,width=640,height=640,framerate=30/1 \
     ! videoconvert ! video/x-raw,format=BGR \
-    ! ptpeople model=best.rknn confidence=0.1 drop-empty=false rknn-cores=2 \
+    ! ptpeople model=best.rknn confidence=0.6 drop-empty=false rknn-cores=2 \
     ! fakesink sync=false
 ```
 
@@ -196,7 +201,7 @@ Windows — `run.ps1`, Linux — `run.sh`; строка конвейера од�
 
 ```bash
 ./gst-env.sh gst-inspect-1.0 ptpeople
-./gst-env.sh gst-launch-1.0 filesrc location=input.mp4 ! decodebin ! videoconvert ! video/x-raw,format=BGR,interlace-mode=progressive ! ptpeople model=best.rknn confidence=0.1 ! fakesink
+./gst-env.sh gst-launch-1.0 filesrc location=input.mp4 ! decodebin ! videoconvert ! video/x-raw,format=BGR,interlace-mode=progressive ! ptpeople model=best.rknn confidence=0.6 ! fakesink
 ```
 
 На Windows загрузчик Python-плагинов в conda-сборке отсутствует (`gstpython.dll` без `gst_plugin_desc`), поэтому `gst-launch-1.0` элемент не увидит. Там работает только запуск через `run.py` / `run.ps1`.
@@ -225,7 +230,7 @@ class PtPeople(GstBase.BaseTransform):
     person_class = GObject.Property(type=int, default=0)
     interval = GObject.Property(type=int, default=1)
     overlap = GObject.Property(type=int, default=96)
-    confidence = GObject.Property(type=float, default=0.25)
+    confidence = GObject.Property(type=float, default=0.6)
     iou = GObject.Property(type=float, default=0.45)
 ```
 
@@ -253,7 +258,7 @@ class PtPeople(GstBase.BaseTransform):
 | `person-class` | 0 | индекс класса человека в модели |
 | `interval` | 1 | обрабатывать каждый N-й кадр, начиная с первого |
 | `overlap` | 96 | перекрытие тайлов в пикселях, тайл 640 × 640 |
-| `confidence` | 0.25 | порог уверенности |
+| `confidence` | 0.6 | порог уверенности |
 | `iou` | 0.45 | порог NMS и удаления дублей на стыках |
 | `backend` | auto | `cpu` (Ultralytics), `rknn` (NPU) или `auto` по расширению модели |
 | `rknn-cores` | auto | `auto`, `0`, `1`, `2`, `0_1_2` |

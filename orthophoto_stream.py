@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import queue
 import signal
 import sys
@@ -908,12 +909,15 @@ def parse_args(argv=None) -> argparse.Namespace:
                      help="элемент с параметрами: 'myplugin model=... threshold=0.4'")
     ann.add_argument("--plugin-caps", default="",
                      help="capsfilter перед плагином, напр. video/x-raw,format=RGB")
+    ann.add_argument("--min-confidence", type=float, default=0.6,
+                     help="минимальная уверенность (0..1) для записи в веб-список "
+                          "людей; слабее — считаем ложным срабатыванием")
 
     npu = parser.add_argument_group("RKNN (--annotator rknn)")
     npu.add_argument("--rknn-model", default="", help="путь к .rknn")
     npu.add_argument("--rknn-labels", default="", help="файл классов, по одному в строке")
     npu.add_argument("--rknn-size", type=int, default=640, help="вход модели")
-    npu.add_argument("--rknn-conf", type=float, default=0.25)
+    npu.add_argument("--rknn-conf", type=float, default=0.6)
     npu.add_argument("--rknn-iou", type=float, default=0.45)
     npu.add_argument("--rknn-cores", default="auto",
                      help="auto | 0 | 1 | 2 | 0_1_2")
@@ -929,6 +933,111 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 
 # ---------------------------------------------------------------------------
+# Загрузка своего снимка и перезапуск процесса (для веб-панели)
+# ---------------------------------------------------------------------------
+
+UPLOADS_DIR = Path(__file__).resolve().parent / "uploads"
+MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_UPLOAD_SIDE = 12000
+UPLOAD_KEEP = 5
+
+
+def _safe_stem(filename: str) -> str:
+    stem = Path(filename or "").stem.lower()
+    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in stem)
+    return (cleaned.strip("-") or "plan")[:40]
+
+
+def _prune_uploads(keep: Path) -> None:
+    try:
+        files = sorted(
+            UPLOADS_DIR.glob("*.jpg"),
+            key=lambda item: item.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return
+    for old in files[UPLOAD_KEEP:]:
+        if old == keep:
+            continue
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
+def save_uploaded_plan(data: bytes, filename: str) -> dict:
+    """Проверяет снимок из браузера и кладёт его в uploads/ как JPEG."""
+    if cv2 is None:
+        raise ValueError("OpenCV недоступен: нечем проверить изображение")
+    if not data:
+        raise ValueError("пустой файл")
+    if len(data) > MAX_UPLOAD_BYTES:
+        limit_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise ValueError(f"файл больше {limit_mb} МБ")
+    image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("не удалось прочитать изображение (нужен JPEG/PNG/TIFF)")
+    height, width = image.shape[:2]
+    if max(width, height) > MAX_UPLOAD_SIDE:
+        raise ValueError(
+            f"слишком большой снимок: {width}x{height}, "
+            f"максимум {MAX_UPLOAD_SIDE} px по стороне"
+        )
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    target = UPLOADS_DIR / f"{_safe_stem(filename)}-{time.strftime('%Y%m%d-%H%M%S')}.jpg"
+    if not cv2.imwrite(
+        str(target), image, [int(cv2.IMWRITE_JPEG_QUALITY), 92]
+    ):
+        raise ValueError("не удалось сохранить снимок")
+    _prune_uploads(keep=target)
+    return {
+        "ok": True,
+        "path": str(target),
+        "name": target.name,
+        "width": width,
+        "height": height,
+    }
+
+
+def _argv_with_image(argv: list, image: str) -> list:
+    """Возвращает argv с подменённым --image (поддерживает обе формы записи)."""
+    result: list = []
+    replaced = False
+    index = 0
+    while index < len(argv):
+        item = argv[index]
+        if item == "--image" and index + 1 < len(argv):
+            result.extend(["--image", image])
+            replaced = True
+            index += 2
+            continue
+        if item.startswith("--image="):
+            result.append("--image=" + image)
+            replaced = True
+            index += 1
+            continue
+        result.append(item)
+        index += 1
+    if not replaced:
+        result.extend(["--image", image])
+    return result
+
+
+def _exec_self(image: Optional[str]) -> None:
+    """Перезапускает процесс тем же интерпретатором: env и mount-namespace
+    (подмена librknnrt.so через unshare) сохраняются."""
+    argv = list(sys.argv)
+    if image:
+        argv = _argv_with_image(argv, image)
+    script = os.path.abspath(argv[0])
+    print(f"[restart] {' '.join([script] + argv[1:])}", flush=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execv(sys.executable, [sys.executable, script, *argv[1:]])
+
+
+# ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
 
@@ -939,6 +1048,8 @@ def main(argv=None) -> int:
         raise SystemExit("--width/--height слишком малы")
     if args.fps < 0:
         raise SystemExit("--fps должен быть >= 0 (0 = без ограничения)")
+    if not 0.0 <= args.min_confidence <= 1.0:
+        raise SystemExit("--min-confidence должен быть в диапазоне 0..1")
 
     # Если модель указана относительно, но запуск идёт из другой папки,
     # ищем её рядом со скриптом (best.pt / best.rknn лежат в корне проекта).
@@ -1007,6 +1118,25 @@ def main(argv=None) -> int:
     hub = None
     server = None
     people_tracker = None
+    restart_state = {"pending": False, "image": None}
+
+    def request_restart(image: Optional[str] = None) -> None:
+        """Ставит перезапуск: штатно гасит поток, затем execv в main()."""
+        if restart_state["pending"]:
+            return
+        restart_state["pending"] = True
+        if image and isinstance(image, str):
+            restart_state["image"] = image
+        print(f"[restart] перезапуск (снимок: {restart_state['image'] or 'текущий'})",
+              flush=True)
+
+        def trigger() -> None:
+            time.sleep(0.5)  # даём ответу /restart или /upload уйти в браузер
+            stop.set()
+            loop.quit()
+
+        threading.Thread(target=trigger, name="restart", daemon=True).start()
+
     if web_enabled:
         from webui import FrameHub, start_server
         from people_tracker import PeopleTracker
@@ -1017,10 +1147,19 @@ def main(argv=None) -> int:
             generator.view_h,
             args.width,
             args.height,
+            min_confidence=args.min_confidence,
         )
         map_jpeg = make_map_thumbnail(source)
         server, _ = start_server(
-            hub, args.web_host, args.web_port, camera, people_tracker, map_jpeg
+            hub, args.web_host, args.web_port, camera, people_tracker, map_jpeg,
+            restart=request_restart,
+            upload=save_uploaded_plan,
+            image_info={
+                "name": Path(args.image).name,
+                "width": source.width,
+                "height": source.height,
+            },
+            min_confidence=args.min_confidence,
         )
         shown_host = "127.0.0.1" if args.web_host in ("0.0.0.0", "::") else args.web_host
         print(
@@ -1217,6 +1356,9 @@ def main(argv=None) -> int:
         if detector is not None:
             detector.close()
         source.close()
+
+    if restart_state["pending"]:
+        _exec_self(restart_state["image"])
 
     return 0
 

@@ -30,3 +30,9 @@ __pycache__/
 calib/
 dataset.txt
 *.log
+
+# Снимки, загруженные через веб-панель (POST /upload).
+uploads/
+
+# Локальные параметры systemd-службы (шаблон - deploy/pt-detector.env).
+pt-detector.env
